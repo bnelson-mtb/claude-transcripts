@@ -138,7 +138,11 @@ async function focusOn($: EngineInterface, key: string): Promise<void> {
     await $.ui.focus({ requestId: PANE, key })
   } catch {
     // the ring stays where it was
+    return
   }
+  // Remembered here too, not only in the ui.focus hook: `d` acts on it next, and the
+  // mod's own call need not pass through its own hook.
+  if (!HOTKEYS.includes(key)) await update($, focusedAtom, () => key)
 }
 
 async function rescan($: EngineInterface): Promise<void> {
@@ -292,7 +296,10 @@ const sameTarget = (p: NonNullable<TxPending>, t: Target) =>
   (p.kind === 'group' && t.kind === 'group' && p.group === t.group) ||
   (p.kind === 'purge' && t.kind === 'purge')
 
-/** The `d` key: asks to delete what is highlighted; pressed again on the same thing, confirms. */
+/**
+ * The `d` key: deletes the highlighted session at once; on a category or the clean up it asks
+ * first, and pressed again on the same thing, confirms.
+ */
 async function pressDelete($: EngineInterface): Promise<void> {
   if (await read($, busyAtom)) return
   const rows = (await read($, scanAtom))?.rows ?? []
@@ -329,8 +336,12 @@ async function pressDelete($: EngineInterface): Promise<void> {
     await update($, noticeAtom, () => `"${row.title}" is managed by the desktop app; delete it from there.`)
     return
   }
-  await update($, selectedAtom, () => row.key)
-  await ask($, { kind: 'row', key: row.key }, `no-${row.key}`)
+  // A session goes at once, no confirm and no details box (its Delete… button still asks).
+  // The highlight moves on to the next session in its group, so presses can follow one another.
+  const siblings = rows.filter(r => r.group === row.group).sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const at = siblings.findIndex(r => r.key === row.key)
+  const next = siblings[at + 1] ?? siblings[at - 1]
+  await deleteRows($, [row.key], next ? `row-${next.key}` : `grp-${row.group}`)
 }
 
 async function setDays($: EngineInterface, days: number | null): Promise<void> {
@@ -610,7 +621,7 @@ export const register: Register = on => {
 
         <Box flexDirection="column" marginTop={1}>
           <Button key={stop('refresh')} plain hotkey="r" label="Refresh" {...start('refresh')} onPress={() => rescan($)} />
-          <Button key={DELETE_KEY} plain hotkey="d" label="Delete the highlighted item" onPress={() => pressDelete($)} />
+          <Button key={DELETE_KEY} plain hotkey="d" label="Delete the highlighted item (at once)" onPress={() => pressDelete($)} />
           <Button
             key={COPY_KEY}
             plain

@@ -241,7 +241,7 @@ test('a whole group clears after its confirm, leaving running sessions', async (
   }
 })
 
-test('d asks to delete the highlighted session, and d again on it confirms', async ($, on) => {
+test('d deletes the highlighted session at once, and asks first on a category', async ($, on) => {
   const calls = fresh()
   engine(on, calls)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -250,15 +250,16 @@ test('d asks to delete the highlighted session, and d again on it confirms', asy
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await $.ui.focus({ requestId: 'transcripts', key: 'row-tx:old-desktop' })
   await ui.press({ key: 'hk-delete' })
-  expect(await ui.find({ key: 'yes-tx:old-desktop' })).toBeDefined()
-  expect(calls.deletes.length).toBe(0)
-  await ui.press({ key: 'hk-delete' })
   expect(calls.deletes.length).toBe(1)
   expect(JSON.parse(calls.deletes[0] ?? '{}').paths[0]).toMatch(/old-desktop[.]jsonl$/)
+  // no confirm, no details box
+  expect(await ui.find({ key: 'yes-tx:old-desktop' })).toBeUndefined()
+  expect(await ui.find({ key: 'del-tx:old-desktop' })).toBeUndefined()
 
-  // d on a category header asks to clear it
+  // on a category header d asks before clearing the whole category
   await $.ui.focus({ requestId: 'transcripts', key: 'grp-desktop' })
   await ui.press({ key: 'hk-delete' })
+  expect(calls.deletes.length).toBe(1)
   expect(await ui.find({ key: 'yes-group-desktop' })).toBeDefined()
   // moving to another session and pressing d starts a new ask instead of confirming the old one
   await $.ui.focus({ requestId: 'transcripts', key: 'row-tx:live-cli' })
