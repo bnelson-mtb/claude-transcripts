@@ -45,7 +45,7 @@ export type TxPending =
 /** busy: yellow, stays; ok: green, clears itself; warn: amber, clears itself; error: red, stays. */
 export type TxTone = 'busy' | 'ok' | 'warn' | 'error'
 
-/** A one-line status drawn under the pane element whose key is `at` (`row-…`, `grp-…`, `purge`, `refresh`, `auto`). */
+/** A one-line status drawn under the pane element whose key is `at` (`row-…`, `grp-…`, `purge`, `refresh`, `auto`; `top` is under the help line). */
 export type TxFlash = { id: number; at: string; text: string; tone: TxTone } | null
 
 declare module 'claude-code' {

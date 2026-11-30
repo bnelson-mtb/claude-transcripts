@@ -188,7 +188,7 @@ let edits = 0
 let isRefreshing = false
 
 /**
- * Scans the transcripts again. `open` and `refresh` show "Scanning…" under Refresh, and a refresh
+ * Scans the transcripts again. `open` and `refresh` show "Scanning…" at the top, and a refresh
  * then says it is done; `quiet`, the refresh after deletes, shows nothing and blocks nothing.
  */
 async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): Promise<void> {
@@ -196,7 +196,8 @@ async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): P
   if (!isQuiet && isRefreshing) return
   if (!isQuiet) isRefreshing = true
   const startedAt = edits
-  const id = isQuiet ? null : await flash($, 'refresh', 'Scanning…', 'busy')
+  // "Scanning…" sits at the top, under the help line; what the scan found goes under Refresh.
+  const id = isQuiet ? null : await flash($, 'top', 'Scanning…', 'busy')
   try {
     const scan = normalize(await runScript($, 'scan.ps1'))
     const cleanup = await readCleanup($)
@@ -724,6 +725,7 @@ export const register: Register = on => {
           <Text color={AMBER}>The keyboard is on the prompt: press ctrl+x tab (or click here) to use this pane.</Text>
         )}
         <Text dimColor>↑↓ or Tab move · Enter select · d delete · c copy resume · r refresh · x clean up · Esc cancel / close</Text>
+        {statusUnder('top')}
 
         <Box flexDirection="column" marginTop={1}>
           <Button
