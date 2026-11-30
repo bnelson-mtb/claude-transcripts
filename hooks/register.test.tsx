@@ -124,7 +124,11 @@ test('a row deletes only after its confirm, with its sidebar record', async ($, 
     const sent = JSON.parse(calls.deletes[0] ?? '{}')
     expect(sent.paths).toEqual(['C:\\Users\\t\\.claude\\projects\\C--repo\\old-desktop.jsonl'])
     expect(sent.records).toEqual([{ json: 'C:\\data\\claude-code-sessions\\a\\b\\local_rec1.json', uuid: 'rec1' }])
-    expect((await ui.find({ type: 'Text', text: /^Deleted 1 session/ }))?.text).toMatch(/Removed 1 from the desktop sidebar/)
+    const done = await ui.find({ type: 'Text', text: /^✓ Deleted "Old desktop chat"/ })
+    expect(done?.text).toMatch(/also left the desktop sidebar/)
+    expect(done?.props).toMatchObject({ color: '#3fb950' })
+    // the details box closed with the delete
+    expect(await ui.find({ key: 'del-tx:old-desktop' })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -343,11 +347,55 @@ test("c copies the highlighted session's resume command", async ($, on) => {
   await $.ui.focus({ requestId: 'transcripts', key: 'row-tx:old-desktop' })
   await ui.press({ key: 'hk-copy' })
   expect(copies).toEqual(['cd "C:\\repo"; claude --resume old-desktop'])
-  expect(await ui.find({ type: 'Text', text: /^Resume command copied/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✓ Copied the resume command/ })).toBeDefined()
   // a Cowork session has no resume command
   await $.ui.focus({ requestId: 'transcripts', key: 'row-cw:ditto_x' })
   await ui.press({ key: 'hk-copy' })
   expect(copies.length).toBe(1)
   expect(await ui.find({ type: 'Text', text: /has no resume command/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('copying from the details box closes it and says so under the row', async ($, on) => {
+  const calls = fresh()
+  engine(on, calls)
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'transcripts' })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'row-tx:old-desktop' })
+    await ui.press({ key: 'copy-tx:old-desktop' })
+    expect(await ui.find({ key: 'copy-tx:old-desktop' })).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^✓ Copied the resume command/ }))?.props).toMatchObject({
+      color: '#3fb950',
+    })
+    await ui.unmount()
+  }
+})
+
+test('status lines sit under what they are about, never at the top, and clear themselves', async ($, on) => {
+  const calls = fresh()
+  engine(on, calls)
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'transcripts' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'notice-dismiss' })).toBeUndefined()
+  await $.ui.focus({ requestId: 'transcripts', key: 'row-tx:old-desktop' })
+  await ui.press({ key: 'hk-delete' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  const done = texts.findIndex(t => /^✓ Deleted "Old desktop chat"/.test(t))
+  // under the Desktop header, where the session was, and below the help line
+  expect(done).toBeGreaterThan(texts.findIndex(t => /Desktop app \(Code tab\)/.test(t)))
+  expect(done).toBeGreaterThan(texts.findIndex(t => /Tab move/.test(t)))
+  await clock.advance(9_000)
+  expect(await ui.find({ type: 'Text', text: /^✓ Deleted/ })).toBeUndefined()
+
+  // a refresh reports under Refresh
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /^✓ Refreshed: 3 sessions/ })).toBeDefined()
   await ui.unmount()
 })

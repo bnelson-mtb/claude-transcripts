@@ -42,6 +42,12 @@ export type TxPending =
   | { kind: 'group'; group: TxGroup; keys: string[] }
   | null
 
+/** busy: yellow, stays; ok: green, clears itself; warn: amber, clears itself; error: red, stays. */
+export type TxTone = 'busy' | 'ok' | 'warn' | 'error'
+
+/** A one-line status drawn under the pane element whose key is `at` (`row-…`, `grp-…`, `purge`, `refresh`, `auto`). */
+export type TxFlash = { id: number; at: string; text: string; tone: TxTone } | null
+
 declare module 'claude-code' {
   interface PluginState {
     transcripts: {
@@ -52,10 +58,10 @@ declare module 'claude-code' {
       pending: Shaped<TxPending>
       /** The key of the pane element the highlight is on, for the `d` key. */
       focused: Shaped<string | null>
-      busy: Shaped<string | null>
-      notice: Shaped<string | null>
-      /** What the last Clean up now did, shown under its button. */
-      purgeResult: Shaped<{ text: string; isOk: boolean } | null>
+      /** The status line, under the element the person acted on. */
+      flash: Shaped<TxFlash>
+      /** Sessions whose delete is running: hidden from the list until it finishes. */
+      deleting: Shaped<string[]>
     }
   }
 }

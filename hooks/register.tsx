@@ -3,7 +3,7 @@ import type { EngineInterface, Register, UiCopyArgs } from 'claude-code'
 
 type Surface = UiCopyArgs['surface']
 
-import type { TxCleanup, TxGroup, TxPending, TxRow, TxScan } from '../types'
+import type { TxCleanup, TxGroup, TxPending, TxRow, TxScan, TxTone } from '../types'
 
 const PANE = 'transcripts'
 const DAY = 86_400_000
@@ -19,9 +19,11 @@ const DELETE_KEY = 'hk-delete'
 const COPY_KEY = 'hk-copy'
 /** The hotkey buttons act on the highlight, so they never take it. */
 const HOTKEYS: readonly string[] = [DELETE_KEY, COPY_KEY]
-/** How long a clean up's success line stays (failures stay until the next clean up). */
+/** How long a status line stays: a done line, a quick check, a warning (busy and failed lines stay). */
 const DONE_MS = 8_000
 const CHECKED_MS = 3_000
+const WARN_MS = 6_000
+const TONE_COLOR: Record<TxTone, string> = { busy: 'yellow', ok: GREEN, warn: AMBER, error: 'red' }
 /** Kept in the collapsed list while the Auto-delete section is open (it starts closed). */
 const AUTO_OPEN = 'auto:open'
 
@@ -39,10 +41,9 @@ const cleanupAtom = atom({ plugin: 'transcripts', key: 'cleanup' } as const, nul
 const collapsedAtom = atom({ plugin: 'transcripts', key: 'collapsed' } as const, [], { shape: 'collapsed-1' })
 const selectedAtom = atom({ plugin: 'transcripts', key: 'selected' } as const, null, { shape: 'selected-1' })
 const pendingAtom = atom({ plugin: 'transcripts', key: 'pending' } as const, null, { shape: 'pending-2' })
-const busyAtom = atom({ plugin: 'transcripts', key: 'busy' } as const, null, { shape: 'busy-1' })
-const noticeAtom = atom({ plugin: 'transcripts', key: 'notice' } as const, null, { shape: 'notice-1' })
 const focusedAtom = atom({ plugin: 'transcripts', key: 'focused' } as const, null, { shape: 'focused-1' })
-const purgeResultAtom = atom({ plugin: 'transcripts', key: 'purgeResult' } as const, null, { shape: 'purge-result-1' })
+const flashAtom = atom({ plugin: 'transcripts', key: 'flash' } as const, null, { shape: 'flash-1' })
+const deletingAtom = atom({ plugin: 'transcripts', key: 'deleting' } as const, [], { shape: 'deleting-1' })
 
 type DeleteResult = {
   deleted: string[]
@@ -145,135 +146,280 @@ async function focusOn($: EngineInterface, key: string): Promise<void> {
   if (!HOTKEYS.includes(key)) await update($, focusedAtom, () => key)
 }
 
-async function rescan($: EngineInterface): Promise<void> {
-  await update($, busyAtom, () => 'Scanning…')
+/** The sessions the pane lists: the last scan, less those being deleted. */
+async function shownRows($: EngineInterface): Promise<TxRow[]> {
+  const [scan, deleting] = await Promise.all([read($, scanAtom), read($, deletingAtom)])
+  return (scan?.rows ?? []).filter(r => !deleting.includes(r.key))
+}
+
+const byNewest = (a: TxRow, b: TxRow) => b.mtimeMs - a.mtimeMs
+
+// The pending auto-clear of the status line; a newer line cancels the older one's.
+let flashTimer: { cancel: () => void } | null = null
+let lastFlashId = 0
+
+/**
+ * Shows a status line under the pane element `at`, in place of any other: busy (yellow) and
+ * error (red) lines stay until the next one; ok (green) and warn (amber) lines clear themselves.
+ */
+async function flash($: EngineInterface, at: string, text: string, tone: TxTone, ms?: number): Promise<number> {
+  flashTimer?.cancel()
+  flashTimer = null
+  const id = (lastFlashId = Math.max(lastFlashId + 1, Date.now()))
+  await update($, flashAtom, () => ({ id, at, text, tone }))
+  const stay = ms ?? (tone === 'ok' ? DONE_MS : tone === 'warn' ? WARN_MS : null)
+  if (stay !== null) {
+    flashTimer = $.clock.after(stay, () => {
+      flashTimer = null
+      void clearFlash($, id)
+    })
+  }
+  return id
+}
+
+/** Clears the status line, unless a newer one has taken its place. */
+async function clearFlash($: EngineInterface, id: number): Promise<void> {
+  await update($, flashAtom, f => (f?.id === id ? null : f))
+}
+
+// Bumped when a delete is asked for and when one finishes: a scan begun before then may still list
+// what was deleted, so its rows are dropped (the scan that follows the deletes replaces them).
+let edits = 0
+let isRefreshing = false
+
+/**
+ * Scans the transcripts again. `open` and `refresh` show "Scanning…" under Refresh, and a refresh
+ * then says it is done; `quiet`, the refresh after deletes, shows nothing and blocks nothing.
+ */
+async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): Promise<void> {
+  const isQuiet = mode === 'quiet'
+  if (!isQuiet && isRefreshing) return
+  if (!isQuiet) isRefreshing = true
+  const startedAt = edits
+  const id = isQuiet ? null : await flash($, 'refresh', 'Scanning…', 'busy')
   try {
     const scan = normalize(await runScript($, 'scan.ps1'))
     const cleanup = await readCleanup($)
-    await update($, scanAtom, () => scan)
     await update($, cleanupAtom, () => cleanup)
+    if (edits === startedAt) await update($, scanAtom, () => scan)
+    if (isQuiet) return
     if (scan.errors.length > 0) {
-      await update($, noticeAtom, () => `Scan warnings: ${scan.errors.slice(0, 2).join('; ')}`)
+      await flash($, 'refresh', `Scan warnings: ${scan.errors.slice(0, 2).join('; ')}`, 'warn')
+    } else if (mode === 'refresh') {
+      await flash($, 'refresh', `✓ Refreshed: ${plural(scan.rows.length, 'session')}.`, 'ok', CHECKED_MS)
+    } else if (id !== null) {
+      await clearFlash($, id)
     }
   } catch (err) {
-    await update($, noticeAtom, () => `Scan failed: ${message(err)}`)
+    if (!isQuiet) await flash($, 'refresh', `Scan failed: ${message(err)}`, 'error')
   } finally {
-    await update($, busyAtom, () => null)
+    if (!isQuiet) isRefreshing = false
   }
 }
 
-// The pending auto-clear of the clean up's line; a newer line cancels the older one's.
-let purgeResultTimer: { cancel: () => void } | null = null
+// Deletes run one at a time, in the order asked; a session leaves the list as soon as it is asked for.
+let queue: Promise<void> = Promise.resolve()
+/** Sessions asked to be deleted whose delete has not finished. */
+const inFlight = new Set<string>()
 
-/** Shows the clean up's result under its button; a success clears itself after `ms`. */
-async function showPurgeResult($: EngineInterface, text: string, isOk: boolean, ms: number): Promise<void> {
-  purgeResultTimer?.cancel()
-  purgeResultTimer = null
-  await update($, purgeResultAtom, () => ({ text, isOk }))
-  if (isOk) {
-    purgeResultTimer = $.clock.after(ms, () => {
-      purgeResultTimer = null
-      void update($, purgeResultAtom, () => null)
-    })
-  }
+/** The deletes asked for since the queue was last empty, summed up in the one line under them. */
+type Batch = {
+  /** The element the line is drawn under: the latest delete's. */
+  at: string
+  asked: TxRow[]
+  finished: number
+  deleted: number
+  freed: number
+  tombstoned: number
+  skipped: string[]
+  errors: string[]
+}
+let batch: Batch | null = null
+
+/** A title cut to fit a status line. */
+function short(title: string): string {
+  const one = title.replace(/\s+/g, ' ').trim() || '(untitled)'
+  return one.length <= 48 ? one : `${one.slice(0, 47)}…`
 }
 
-async function deleteRows($: EngineInterface, keys: readonly string[], then: string): Promise<void> {
-  if (await read($, busyAtom)) return
-  const scan = await read($, scanAtom)
-  const rows = (scan?.rows ?? []).filter(r => keys.includes(r.key) && isDeletable(r))
+function deletingText(b: Batch): string {
+  const only = b.asked.length === 1 ? b.asked[0] : undefined
+  if (only) return `Deleting "${short(only.title)}"…`
+  return `Deleting ${b.asked.length} sessions…${b.finished > 0 ? ` ${b.finished} done` : ''}`
+}
+
+function doneText(b: Batch, desktopRunning: boolean): string {
+  if (b.errors.length > 0) {
+    const failed = b.asked.length - b.deleted
+    return b.deleted > 0 ? `Deleted ${b.deleted}; ${failed} failed: ${b.errors[0]}` : `Delete failed: ${b.errors[0]}`
+  }
+  const only = b.asked.length === 1 ? b.asked[0] : undefined
+  const what = only ? `"${short(only.title)}"` : plural(b.deleted, 'session')
+  let text = `${b.at === 'purge' ? '✓ Clean up done. Deleted' : '✓ Deleted'} ${what}, freed ${size(b.freed)}.`
+  if (b.tombstoned > 0) {
+    text += only ? ' It also left the desktop sidebar' : ` ${b.tombstoned} also left the desktop sidebar`
+    text += desktopRunning ? ` (restart the desktop app if it still lists ${only ? 'it' : 'them'}).` : '.'
+  }
+  if (b.skipped.length > 0) text += ` Skipped ${b.skipped.length}: ${b.skipped[0]}.`
+  return text
+}
+
+/**
+ * Deletes `rows` without asking. The highlight moves to `focusTo` first, so it never sits on a row
+ * as the row vanishes; the rows leave the list at once, and the line under `at` follows the work.
+ */
+async function deleteSessions($: EngineInterface, rows: readonly TxRow[], at: string, focusTo: string): Promise<void> {
+  await focusOn($, focusTo)
   await update($, pendingAtom, () => null)
-  if (rows.length === 0) return
-  await update($, busyAtom, () => `Deleting ${plural(rows.length, 'session')}…`)
-  let text: string
-  let isOk = false
+  const list = rows.filter(r => isDeletable(r) && !inFlight.has(r.key))
+  if (list.length === 0) return
+  const keys = list.map(r => r.key)
+  for (const key of keys) inFlight.add(key)
+  edits++
+  await update($, selectedAtom, s => (s !== null && keys.includes(s) ? null : s))
+  await update($, deletingAtom, d => [...d, ...keys])
+  const b = (batch ??= { at, asked: [], finished: 0, deleted: 0, freed: 0, tombstoned: 0, skipped: [], errors: [] })
+  b.at = at
+  b.asked.push(...list)
+  await flash($, at, deletingText(b), 'busy')
+  // Not awaited: the next press need not wait for this delete to finish.
+  queue = queue.then(() => runDelete($, list)).catch(() => undefined)
+}
+
+async function runDelete($: EngineInterface, rows: readonly TxRow[]): Promise<void> {
+  const keys = rows.map(r => r.key)
+  let result: DeleteResult | null = null
+  let failure = ''
   try {
     const request = { paths: rows.flatMap(r => r.paths), records: rows.flatMap(r => r.records) }
-    const result = (await runScript($, 'delete.ps1', JSON.stringify(request))) as DeleteResult
-    const skipped = Array.isArray(result.skipped) ? result.skipped : []
-    text = `Deleted ${plural(rows.length, 'session')}, freed ${size(Number(result.freedBytes) || 0)}.`
-    if (Number(result.tombstoned) > 0) {
-      text += ` Removed ${result.tombstoned} from the desktop sidebar`
-      text += scan?.desktopRunning ? ' (restart the desktop app if it still lists them).' : '.'
-    }
-    if (skipped.length > 0) text += ` Skipped ${skipped.length}: ${skipped[0]?.reason ?? ''}.`
-    isOk = true
+    result = (await runScript($, 'delete.ps1', JSON.stringify(request))) as DeleteResult
   } catch (err) {
-    text = `Delete failed: ${message(err)}`
+    failure = message(err)
   }
-  await update($, selectedAtom, () => null)
-  await update($, busyAtom, () => null)
-  await rescan($)
-  // The clean up reports under its own button; other deletes use the notice at the top.
-  if (then === 'purge') await showPurgeResult($, isOk ? `✓ Clean up done. ${text}` : text, isOk, DONE_MS)
-  else await update($, noticeAtom, () => text)
-  await focusOn($, then)
+  for (const key of keys) inFlight.delete(key)
+  edits++
+  // Done: out of the scan. Failed: back in the list. The scan after the deletes corrects either.
+  if (result) {
+    await update($, scanAtom, s => (s === null ? s : { ...s, rows: s.rows.filter(r => !keys.includes(r.key)) }))
+  }
+  await update($, deletingAtom, d => d.filter(k => !keys.includes(k)))
+  const b = batch
+  if (b === null) return
+  b.finished += rows.length
+  if (result) {
+    b.deleted += rows.length
+    b.freed += Number(result.freedBytes) || 0
+    b.tombstoned += Number(result.tombstoned) || 0
+    if (Array.isArray(result.skipped)) b.skipped.push(...result.skipped.map(s => s.reason))
+  } else {
+    b.errors.push(failure)
+  }
+  if (inFlight.size > 0) {
+    await flash($, b.at, deletingText(b), 'busy')
+    return
+  }
+  batch = null
+  const scan = await read($, scanAtom)
+  await flash($, b.at, doneText(b, scan?.desktopRunning === true), b.errors.length > 0 ? 'error' : 'ok')
+  await rescan($, 'quiet')
 }
 
-/** Where the highlight goes back to when a confirm is cancelled, and after it is carried out. */
-function anchors(p: NonNullable<TxPending>, rows: readonly TxRow[]): { back: string; after: string } {
-  if (p.kind === 'purge') return { back: 'purge', after: 'purge' }
-  if (p.kind === 'group') return { back: `clear-${p.group}`, after: `grp-${p.group}` }
-  const group = rows.find(r => r.key === p.key)?.group ?? 'desktop'
-  return { back: `del-${p.key}`, after: `grp-${group}` }
+/** Deletes one session at once: the highlight moves to the next in its group, the line sits where it was. */
+async function deleteSession($: EngineInterface, row: TxRow): Promise<void> {
+  const siblings = (await shownRows($)).filter(r => r.group === row.group).sort(byNewest)
+  const at = siblings.findIndex(r => r.key === row.key)
+  if (at < 0) return
+  const above = at > 0 ? siblings[at - 1] : undefined
+  const next = siblings[at + 1] ?? above
+  const header = `grp-${row.group}`
+  await deleteSessions($, [row], above ? `row-${above.key}` : header, next ? `row-${next.key}` : header)
+}
+
+/**
+ * Where the highlight waits while a confirm comes or goes (`hold`, drawn throughout, so the
+ * highlight is never on an element as it vanishes), and where Cancel puts it back (`back`).
+ */
+function anchors(p: NonNullable<TxPending>): { hold: string; back: string } {
+  if (p.kind === 'purge') return { hold: 'purge', back: 'purge' }
+  if (p.kind === 'group') return { hold: `grp-${p.group}`, back: `clear-${p.group}` }
+  return { hold: `row-${p.key}`, back: `del-${p.key}` }
 }
 
 /** Shows a confirm and puts the highlight on its Cancel, so a stray Enter deletes nothing. */
 async function ask($: EngineInterface, p: NonNullable<TxPending>, cancelKey: string): Promise<void> {
-  if (p.kind === 'purge') await update($, purgeResultAtom, () => null)
+  await focusOn($, anchors(p).hold)
   await update($, pendingAtom, () => p)
   await focusOn($, cancelKey)
 }
 
 async function cancel($: EngineInterface): Promise<void> {
   const p = await read($, pendingAtom)
+  if (!p) return
+  const { hold, back } = anchors(p)
+  await focusOn($, hold)
   await update($, pendingAtom, () => null)
-  if (p) await focusOn($, anchors(p, (await read($, scanAtom))?.rows ?? []).back)
+  if (back !== hold) await focusOn($, back)
 }
 
 async function confirm($: EngineInterface): Promise<void> {
   const p = await read($, pendingAtom)
   if (!p) return
-  const rows = (await read($, scanAtom))?.rows ?? []
-  await deleteRows($, p.kind === 'row' ? [p.key] : p.keys, anchors(p, rows).after)
+  const rows = await shownRows($)
+  if (p.kind === 'row') {
+    const row = rows.find(r => r.key === p.key)
+    if (row) await deleteSession($, row)
+    else await update($, pendingAtom, () => null)
+    return
+  }
+  const at = p.kind === 'purge' ? 'purge' : `grp-${p.group}`
+  await deleteSessions($, rows.filter(r => p.keys.includes(r.key)), at, at)
 }
 
 /** Clean up now: asks to delete what is past the period, or says there is nothing to do. */
 async function askPurge($: EngineInterface, old: readonly TxRow[]): Promise<void> {
-  if (await read($, busyAtom)) return
   if (old.length > 0) {
     await ask($, { kind: 'purge', keys: old.map(r => r.key) }, 'purge-no')
     return
   }
   const days = (await read($, cleanupAtom))?.effective ?? DEFAULT_DAYS
-  await showPurgeResult($, `✓ Checked: nothing is older than ${days} days.`, true, CHECKED_MS)
+  await flash($, 'purge', `✓ Checked: nothing is older than ${days} days.`, 'ok', CHECKED_MS)
 }
 
-/** Copies `cd "<folder>"; claude --resume <id>` for a Code session. */
+/** Copies `cd "<folder>"; claude --resume <id>` for a Code session, then closes its details box. */
 async function copyResume($: EngineInterface, r: TxRow, surface: Surface): Promise<void> {
+  const at = `row-${r.key}`
   const id = r.ids[0]
   if (r.kind !== 'code' || id === undefined) {
-    await update($, noticeAtom, () => `"${r.title}" has no resume command (only Code sessions do).`)
+    await flash($, at, 'This session has no resume command (only Code sessions do).', 'warn')
     return
   }
   const where = r.cwd !== '' ? `cd "${r.cwd}"; ` : ''
   const copied = await $.ui.copy({ text: `${where}claude --resume ${id}`, surface })
-  await update($, noticeAtom, () => (copied.isCopied ? 'Resume command copied.' : 'Could not copy to the clipboard.'))
+  if (!copied.isCopied) {
+    await flash($, at, 'Could not copy to the clipboard.', 'error')
+    return
+  }
+  // Done with its details: the highlight goes back to the row first, then the box closes.
+  if ((await read($, selectedAtom)) === r.key) {
+    await focusOn($, at)
+    await update($, selectedAtom, () => null)
+  }
+  await flash($, at, '✓ Copied the resume command.', 'ok', CHECKED_MS)
 }
 
 /** The `c` key: copies the resume command of the highlighted session. */
 async function pressCopy($: EngineInterface, surface: Surface): Promise<void> {
-  const rows = (await read($, scanAtom))?.rows ?? []
+  const rows = await shownRows($)
   const target = targetOf(await read($, focusedAtom), rows)
   const row = target?.kind === 'row' ? rows.find(r => r.key === target.key) : undefined
   if (!row) {
-    await update($, noticeAtom, () => 'Highlight a session with the arrows, then press c to copy its resume command.')
+    await flash($, 'refresh', 'Highlight a session with the arrows, then press c to copy its resume command.', 'warn')
     return
   }
   await copyResume($, row, surface)
 }
 
-type Target ={ kind: 'row'; key: string } | { kind: 'group'; group: TxGroup } | { kind: 'purge' }
+type Target = { kind: 'row'; key: string } | { kind: 'group'; group: TxGroup } | { kind: 'purge' }
 
 /** What the highlighted element stands for: a session (its row or any of its buttons), a group, or the purge. */
 function targetOf(element: string | null, rows: readonly TxRow[]): Target | null {
@@ -301,12 +447,11 @@ const sameTarget = (p: NonNullable<TxPending>, t: Target) =>
  * first, and pressed again on the same thing, confirms.
  */
 async function pressDelete($: EngineInterface): Promise<void> {
-  if (await read($, busyAtom)) return
-  const rows = (await read($, scanAtom))?.rows ?? []
+  const rows = await shownRows($)
   const target = targetOf(await read($, focusedAtom), rows)
   const pending = await read($, pendingAtom)
   if (target === null) {
-    await update($, noticeAtom, () => 'Highlight a session or a category with the arrows, then press d.')
+    await flash($, 'refresh', 'Highlight a session or a category with the arrows, then press d.', 'warn')
     return
   }
   if (pending !== null && sameTarget(pending, target)) {
@@ -322,32 +467,27 @@ async function pressDelete($: EngineInterface): Promise<void> {
   }
   if (target.kind === 'group') {
     const clearable = rows.filter(r => r.group === target.group && isDeletable(r))
-    if (clearable.length === 0) await update($, noticeAtom, () => 'Nothing in that category can be deleted.')
+    if (clearable.length === 0) await flash($, `grp-${target.group}`, 'Nothing in this category can be deleted.', 'warn')
     else await ask($, { kind: 'group', group: target.group, keys: clearable.map(r => r.key) }, `no-group-${target.group}`)
     return
   }
   const row = rows.find(r => r.key === target.key)
   if (!row) return
   if (row.isLive) {
-    await update($, noticeAtom, () => `"${row.title}" is running. Close it before deleting.`)
+    await flash($, `row-${row.key}`, 'This session is running. Close it before deleting.', 'warn')
     return
   }
   if (row.isProtected) {
-    await update($, noticeAtom, () => `"${row.title}" is managed by the desktop app; delete it from there.`)
+    await flash($, `row-${row.key}`, 'Managed by the desktop app; delete it from there.', 'warn')
     return
   }
-  // A session goes at once, no confirm and no details box (its Delete… button still asks).
-  // The highlight moves on to the next session in its group, so presses can follow one another.
-  const siblings = rows.filter(r => r.group === row.group).sort((a, b) => b.mtimeMs - a.mtimeMs)
-  const at = siblings.findIndex(r => r.key === row.key)
-  const next = siblings[at + 1] ?? siblings[at - 1]
-  await deleteRows($, [row.key], next ? `row-${next.key}` : `grp-${row.group}`)
+  await deleteSession($, row)
 }
 
 async function setDays($: EngineInterface, days: number | null): Promise<void> {
   const home = await $.env.get('USERPROFILE')
   if (!home) {
-    await update($, noticeAtom, () => 'Could not find your home folder; the setting was not changed.')
+    await flash($, 'auto', 'Could not find your home folder; the setting was not changed.', 'error')
     return
   }
   const path = `${home}\\.claude\\settings.json`
@@ -358,7 +498,7 @@ async function setDays($: EngineInterface, days: number | null): Promise<void> {
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
       settings = parsed as Record<string, unknown>
     } catch (err) {
-      await update($, noticeAtom, () => `~/.claude/settings.json could not be read (${message(err)}); left unchanged.`)
+      await flash($, 'auto', `~/.claude/settings.json could not be read (${message(err)}); left unchanged.`, 'error')
       return
     }
   }
@@ -368,17 +508,14 @@ async function setDays($: EngineInterface, days: number | null): Promise<void> {
   const before = await read($, cleanupAtom)
   const isOverridden = before !== null && before.effective !== before.user
   await update($, cleanupAtom, () => ({ user: days, effective: isOverridden ? before.effective : days }))
-  await update($, noticeAtom, () =>
-    days === null
-      ? 'Auto-delete period reset to the default (30 days). It applies the next time Claude Code starts.'
-      : `Auto-delete period set to ${days} days. It applies the next time Claude Code starts.`,
-  )
+  const what = days === null ? `reset to the default (${DEFAULT_DAYS} days)` : `set to ${days} days`
+  await flash($, 'auto', `✓ Auto-delete period ${what}. It applies the next time Claude Code starts.`, 'ok')
 }
 
 async function setCustomDays($: EngineInterface, value: string): Promise<void> {
   const days = Number(value.trim())
   if (!/^\d+$/.test(value.trim()) || days < 1 || days > 36500) {
-    await update($, noticeAtom, () => 'Enter a whole number of days from 1 to 36500.')
+    await flash($, 'auto', 'Enter a whole number of days from 1 to 36500.', 'warn')
     return
   }
   await setDays($, days)
@@ -407,13 +544,16 @@ export const register: Register = on => {
 
   on('command.run', { command: 'transcripts' }, async $ => {
     await update($, pendingAtom, () => null)
+    await update($, flashAtom, () => null)
+    // A delete this module no longer runs (it was reloaded meanwhile): list those sessions again.
+    await update($, deletingAtom, d => d.filter(key => inFlight.has(key)))
     // focus + closeOnEscape + holdToasts: the pane takes the keys as a dialog does,
     // so the arrows walk its buttons, Enter presses one and Esc closes it.
     // rows: inline, ask for room enough that the arrows walk the list rather than scroll it
     const opened = await $.ui.open({
       id: PANE, title: 'Transcripts', focus: true, closeOnEscape: true, holdToasts: true, rows: 28,
     })
-    await rescan($)
+    await rescan($, 'open')
     return { text: opened.isPlaced ? 'Opened the transcripts pane.' : 'The transcripts pane is waiting for room to open.' }
   })
 
@@ -465,14 +605,15 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
-    const [scan, cleanup, collapsed, selected, pending, busy, notice, purgeResult] = await Promise.all([
+    const [scan, cleanup, collapsed, selected, pending, deleting, status] = await Promise.all([
       read($, scanAtom), read($, cleanupAtom), read($, collapsedAtom), read($, selectedAtom),
-      read($, pendingAtom), read($, busyAtom), read($, noticeAtom), read($, purgeResultAtom),
+      read($, pendingAtom), read($, deletingAtom), read($, flashAtom),
     ])
     const cols = Math.max(40, e.props.bodyColumns)
     const now = Date.now()
     const days = cleanup?.effective ?? DEFAULT_DAYS
-    const rows = scan?.rows ?? []
+    // Sessions being deleted are already gone from the list.
+    const rows = (scan?.rows ?? []).filter(r => !deleting.includes(r.key))
     const total = rows.reduce((n, r) => n + r.bytes, 0)
     const cutoff = now - days * DAY
     const old = rows.filter(r => (r.kind === 'code' || r.kind === 'leftover') && isDeletable(r) && r.mtimeMs < cutoff)
@@ -483,7 +624,7 @@ export const register: Register = on => {
       cleanup?.user != null ? '' : cleanup?.effective != null ? ' (set by another settings file)' : ' (default)'
     const isAutoOpen = collapsed.includes(AUTO_OPEN)
     const byGroup = new Map(
-      GROUPS.map(g => [g.id, rows.filter(r => r.group === g.id).sort((a, b) => b.mtimeMs - a.mtimeMs)] as const),
+      GROUPS.map(g => [g.id, rows.filter(r => r.group === g.id).sort(byNewest)] as const),
     )
     // The highlight starts on the newest session of the first open group.
     const firstOpen = GROUPS.find(g => !collapsed.includes(g.id) && (byGroup.get(g.id)?.length ?? 0) > 0)
@@ -495,6 +636,13 @@ export const register: Register = on => {
       drawn.push(key)
       return key
     }
+    // The status line, drawn under the element it is about.
+    const statusUnder = (at: string, indent = 0) =>
+      status?.at === at && (
+        <Box key={`status-${at}`} marginLeft={indent}>
+          <Text color={TONE_COLOR[status.tone]}>{status.text}</Text>
+        </Box>
+      )
 
     const row = (r: TxRow) => {
       const isOpen = selected === r.key
@@ -564,6 +712,7 @@ export const register: Register = on => {
               )}
             </Box>
           )}
+          {statusUnder(`row-${r.key}`, 2)}
         </Box>
       )
     }
@@ -575,13 +724,6 @@ export const register: Register = on => {
           <Text color={AMBER}>The keyboard is on the prompt: press ctrl+x tab (or click here) to use this pane.</Text>
         )}
         <Text dimColor>↑↓ or Tab move · Enter select · d delete · c copy resume · r refresh · x clean up · Esc cancel / close</Text>
-        {busy !== null && <Text color="yellow">{busy}</Text>}
-        {notice !== null && (
-          <Button key={stop('notice-dismiss')} plain onPress={() => update($, noticeAtom, () => null)}>
-            <Text>{notice}</Text>
-            <Text dimColor>  (Enter to dismiss)</Text>
-          </Button>
-        )}
 
         <Box flexDirection="column" marginTop={1}>
           <Button
@@ -617,10 +759,11 @@ export const register: Register = on => {
               <Text dimColor>Claude Code removes transcripts not changed within this period each time it starts.</Text>
             </Box>
           )}
+          {statusUnder('auto')}
         </Box>
 
         <Box flexDirection="column" marginTop={1}>
-          <Button key={stop('refresh')} plain hotkey="r" label="Refresh" {...start('refresh')} onPress={() => rescan($)} />
+          <Button key={stop('refresh')} plain hotkey="r" label="Refresh" {...start('refresh')} onPress={() => rescan($, 'refresh')} />
           <Button key={DELETE_KEY} plain hotkey="d" label="Delete the highlighted item (at once)" onPress={() => pressDelete($)} />
           <Button
             key={COPY_KEY}
@@ -628,6 +771,19 @@ export const register: Register = on => {
             hotkey="c"
             label="Copy the highlighted session's resume command"
             onPress={pressed => pressCopy($, pressed.surface)}
+          />
+          {statusUnder('refresh')}
+          {/* Drawn while its confirm shows too, so the highlight has somewhere to rest as the confirm goes. */}
+          <Button
+            key={stop('purge')}
+            plain
+            hotkey="x"
+            label={
+              old.length > 0
+                ? `Clean up now: delete ${old.length} older than ${days} days (${size(oldBytes)})…`
+                : `Clean up now: nothing older than ${days} days`
+            }
+            onPress={() => askPurge($, old)}
           />
           {pending?.kind === 'purge' ? (
             <Box flexDirection="column" borderStyle="round" paddingX={1}>
@@ -638,20 +794,7 @@ export const register: Register = on => {
               <Button key={stop('purge-yes')} variant="primary" label={`Delete ${pending.keys.length}`} onPress={() => confirm($)} />
             </Box>
           ) : (
-            <Button
-              key={stop('purge')}
-              plain
-              hotkey="x"
-              label={
-                old.length > 0
-                  ? `Clean up now: delete ${old.length} older than ${days} days (${size(oldBytes)})…`
-                  : `Clean up now: nothing older than ${days} days`
-              }
-              onPress={() => askPurge($, old)}
-            />
-          )}
-          {purgeResult !== null && pending?.kind !== 'purge' && (
-            <Text color={purgeResult.isOk ? GREEN : 'red'}>{purgeResult.text}</Text>
+            statusUnder('purge')
           )}
         </Box>
 
@@ -663,7 +806,7 @@ export const register: Register = on => {
 
         {GROUPS.map(g => {
           const list = byGroup.get(g.id) ?? []
-          if (g.id === 'other' && list.length === 0) return false
+          if (g.id === 'other' && list.length === 0 && status?.at !== `grp-${g.id}`) return false
           const isOpen = !collapsed.includes(g.id)
           const bytes = list.reduce((n, r) => n + r.bytes, 0)
           const clearable = list.filter(isDeletable)
@@ -709,6 +852,7 @@ export const register: Register = on => {
                   />
                 )
               )}
+              {statusUnder(`grp-${g.id}`, 2)}
               {isOpen && list.length === 0 && <Text dimColor>  none</Text>}
               {isOpen && list.map(row)}
             </Box>
