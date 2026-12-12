@@ -146,6 +146,21 @@ async function focusOn($: EngineInterface, key: string): Promise<void> {
   if (!HOTKEYS.includes(key)) await update($, focusedAtom, () => key)
 }
 
+async function scrollPane($: EngineInterface, to: 'start' | { key: string }): Promise<void> {
+  try {
+    await $.ui.scroll({ in: PANE, to })
+  } catch {
+    // The action still works on surfaces that cannot scroll.
+  }
+}
+
+/** Bring a top action into view without leaving a hidden session targeted by d. */
+async function revealAction($: EngineInterface, key: 'refresh' | 'purge'): Promise<void> {
+  await update($, focusedAtom, () => null)
+  await focusOn($, key)
+  await scrollPane($, 'start')
+}
+
 /** The sessions the pane lists: the last scan, less those being deleted. */
 async function shownRows($: EngineInterface): Promise<TxRow[]> {
   const [scan, deleting] = await Promise.all([read($, scanAtom), read($, deletingAtom)])
@@ -199,6 +214,10 @@ async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): P
   // "Scanning…" sits at the top, under the help line; what the scan found goes under Refresh.
   const id = isQuiet ? null : await flash($, 'top', 'Scanning…', 'busy')
   try {
+    if (mode === 'refresh') {
+      await revealAction($, 'refresh')
+      await dismissPurge($)
+    }
     const scan = normalize(await runScript($, 'scan.ps1'))
     const cleanup = await readCleanup($)
     await update($, cleanupAtom, () => cleanup)
@@ -364,7 +383,7 @@ async function cancel($: EngineInterface): Promise<void> {
 
 async function confirm($: EngineInterface): Promise<void> {
   const p = await read($, pendingAtom)
-  if (!p) return
+  if (!p || p.kind === 'purge') return
   const rows = await shownRows($)
   if (p.kind === 'row') {
     const row = rows.find(r => r.key === p.key)
@@ -372,18 +391,33 @@ async function confirm($: EngineInterface): Promise<void> {
     else await update($, pendingAtom, () => null)
     return
   }
-  const at = p.kind === 'purge' ? 'purge' : `grp-${p.group}`
+  const at = `grp-${p.group}`
   await deleteSessions($, rows.filter(r => p.keys.includes(r.key)), at, at)
 }
 
-/** Clean up now: asks to delete what is past the period, or says there is nothing to do. */
-async function askPurge($: EngineInterface, old: readonly TxRow[]): Promise<void> {
-  if (old.length > 0) {
-    await ask($, { kind: 'purge', keys: old.map(r => r.key) }, 'purge-no')
+/** A new scan or policy invalidates the previous cleanup question. */
+async function dismissPurge($: EngineInterface): Promise<void> {
+  await update($, pendingAtom, p => p?.kind === 'purge' ? null : p)
+}
+
+/** Only a second Clean up press for the same set of transcripts confirms it. */
+async function pressPurge($: EngineInterface, old: readonly TxRow[], days: number): Promise<void> {
+  await revealAction($, 'purge')
+  const pending = await read($, pendingAtom)
+  const asked = new Set(pending?.kind === 'purge' ? pending.keys : [])
+  if (old.length === 0) {
+    await dismissPurge($)
+    await flash($, 'purge', `✓ Checked: nothing is older than ${days} days.`, 'ok', CHECKED_MS)
+  } else if (asked.size === old.length && old.every(r => asked.has(r.key))) {
+    await deleteSessions($, old, 'purge', 'purge')
+  } else {
+    await update($, pendingAtom, () => ({ kind: 'purge', keys: old.map(r => r.key) }))
+    await focusOn($, 'purge-no')
+    // In a short pane, the question can sit below the fold even after scrolling to the top.
+    await scrollPane($, { key: 'purge-no' })
     return
   }
-  const days = (await read($, cleanupAtom))?.effective ?? DEFAULT_DAYS
-  await flash($, 'purge', `✓ Checked: nothing is older than ${days} days.`, 'ok', CHECKED_MS)
+  await scrollPane($, { key: 'status-purge' })
 }
 
 /** Copies `cd "<folder>"; claude --resume <id>` for a Code session, then closes its details box. */
@@ -420,12 +454,11 @@ async function pressCopy($: EngineInterface, surface: Surface): Promise<void> {
   await copyResume($, row, surface)
 }
 
-type Target = { kind: 'row'; key: string } | { kind: 'group'; group: TxGroup } | { kind: 'purge' }
+type Target = { kind: 'row'; key: string } | { kind: 'group'; group: TxGroup }
 
-/** What the highlighted element stands for: a session (its row or any of its buttons), a group, or the purge. */
+/** The session or group the highlighted element belongs to. */
 function targetOf(element: string | null, rows: readonly TxRow[]): Target | null {
   if (element === null) return null
-  if (element === 'purge' || element === 'purge-no' || element === 'purge-yes') return { kind: 'purge' }
   for (const prefix of ['grp-', 'clear-', 'no-group-', 'yes-group-']) {
     const group = GROUPS.find(g => element === `${prefix}${g.id}`)
     if (group) return { kind: 'group', group: group.id }
@@ -440,11 +473,10 @@ function targetOf(element: string | null, rows: readonly TxRow[]): Target | null
 
 const sameTarget = (p: NonNullable<TxPending>, t: Target) =>
   (p.kind === 'row' && t.kind === 'row' && p.key === t.key) ||
-  (p.kind === 'group' && t.kind === 'group' && p.group === t.group) ||
-  (p.kind === 'purge' && t.kind === 'purge')
+  (p.kind === 'group' && t.kind === 'group' && p.group === t.group)
 
 /**
- * The `d` key: deletes the highlighted session at once; on a category or the clean up it asks
+ * The `d` key: deletes the highlighted session at once; on a category it asks
  * first, and pressed again on the same thing, confirms.
  */
 async function pressDelete($: EngineInterface): Promise<void> {
@@ -457,13 +489,6 @@ async function pressDelete($: EngineInterface): Promise<void> {
   }
   if (pending !== null && sameTarget(pending, target)) {
     await confirm($)
-    return
-  }
-  if (target.kind === 'purge') {
-    const cleanup = await read($, cleanupAtom)
-    const cutoff = Date.now() - (cleanup?.effective ?? DEFAULT_DAYS) * DAY
-    const old = rows.filter(r => (r.kind === 'code' || r.kind === 'leftover') && isDeletable(r) && r.mtimeMs < cutoff)
-    await askPurge($, old)
     return
   }
   if (target.kind === 'group') {
@@ -487,6 +512,7 @@ async function pressDelete($: EngineInterface): Promise<void> {
 
 /** Sets the auto-delete period; says at once that it is saving, and says why when it fails. */
 async function setDays($: EngineInterface, days: number | null): Promise<void> {
+  await dismissPurge($)
   await flash($, 'auto', 'Saving…', 'busy')
   try {
     await writeDays($, days)
@@ -584,11 +610,7 @@ export const register: Register = on => {
     const element = shape.element ?? shape.key
     if (e.requestId === PANE && element !== undefined && moved.deny === undefined) {
       if (!HOTKEYS.includes(element)) await update($, focusedAtom, () => element)
-      try {
-        await $.ui.scroll({ in: PANE, to: { key: element } })
-      } catch {
-        // scrolling is a nicety
-      }
+      await scrollPane($, { key: element })
     }
     return moved
   })
@@ -795,15 +817,14 @@ export const register: Register = on => {
                 ? `Clean up now: delete ${old.length} older than ${days} days (${size(oldBytes)})…`
                 : `Clean up now: nothing older than ${days} days`
             }
-            onPress={() => askPurge($, old)}
+            onPress={() => pressPurge($, old, days)}
           />
           {pending?.kind === 'purge' ? (
             <Box flexDirection="column" borderStyle="round" paddingX={1}>
-              <Text>
-                {`Delete ${plural(pending.keys.length, 'transcript')} not changed in ${days} days (${size(oldBytes)})?${oldInSidebar > 0 ? ` ${oldInSidebar} also leave the desktop sidebar.` : ''} Running sessions and Cowork sessions are left alone. This cannot be undone. Press d again or choose Delete to confirm.`}
+              <Text color="yellow">
+                {`Are you sure? Press x again to permanently delete ${plural(pending.keys.length, 'transcript')} older than ${days} days (${size(oldBytes)}). Esc cancels.${oldInSidebar > 0 ? ` This also removes ${plural(oldInSidebar, 'desktop sidebar entry', 'desktop sidebar entries')}.` : ''}`}
               </Text>
               <Button key={stop('purge-no')} label="Cancel" onPress={() => cancel($)} />
-              <Button key={stop('purge-yes')} variant="primary" label={`Delete ${pending.keys.length}`} onPress={() => confirm($)} />
             </Box>
           ) : (
             statusUnder('purge')

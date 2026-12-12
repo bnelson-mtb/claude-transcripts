@@ -151,18 +151,32 @@ test('running and app-managed sessions offer no delete', async ($, on) => {
   await ui.unmount()
 })
 
-test('the purge asks first, then deletes what is past the period', async ($, on) => {
+test('x shows a yellow warning, then a second x cleans up only expired transcripts', async ($, on) => {
   const calls = fresh()
   engine(on, calls)
+  mock.clock(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'transcripts' })
+  await $.command.run({
+    command: 'transcripts', args: '', origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: PANE.props.bodyColumns },
+  })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await $.ui.mount({
+    ...PANE, surface: 'terminal', props: { ...PANE.props, scroll: { offset: 12, bodyRows: 10 } },
+  })
+  await $.ui.focus({ component: 'Pane', requestId: 'transcripts', element: 'row-tx:old-desktop', origin: { kind: 'person' } })
   expect(await ui.find({ key: 'purge' })).toMatchObject({ props: { hotkey: 'x', plain: true } })
   await ui.press({ key: 'purge' })
   expect(calls.deletes.length).toBe(0)
+  const warning = await ui.find({ type: 'Text', text: /^Are you sure\?.*Press x again/ })
+  expect(warning?.props).toMatchObject({ color: 'yellow' })
+  expect(warning?.text).toMatch(/1 transcript/)
   expect(await ui.find({ key: 'purge-no' })).toBeDefined()
-  await ui.press({ key: 'purge-yes' })
+  await ui.press({ key: 'hk-delete' })
+  expect(calls.deletes.length).toBe(0)
+  await ui.press({ key: 'purge' })
+  expect(calls.deletes.length).toBe(1)
+  expect(await ui.find({ type: 'Text', text: /^Are you sure/ })).toBeUndefined()
   expect(JSON.parse(calls.deletes[0] ?? '{}').paths).toEqual([
     'C:\\Users\\t\\.claude\\projects\\C--repo\\old-desktop.jsonl',
   ])
@@ -235,6 +249,31 @@ test('the pane opens as a dialog the keys walk, starting on the first group\'s n
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'row-tx:live-cli' })).toMatchObject({ props: { autoFocus: true } })
+  await ui.unmount()
+})
+
+test('refresh still completes and d leaves the old session alone when the pane cannot scroll', async ($, on) => {
+  const calls = fresh()
+  engine(on, calls)
+  mock.clock(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({
+    command: 'transcripts', args: '', origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: PANE.props.bodyColumns },
+  })
+
+  const ui = await $.ui.mount({
+    ...PANE, surface: 'terminal', props: { ...PANE.props, scroll: { offset: 12, bodyRows: 10 } },
+  })
+  await $.ui.focus({
+    component: 'Pane', requestId: 'transcripts', element: 'row-tx:old-desktop', origin: { kind: 'person' },
+  })
+  expect(calls.focuses).toContain('row-tx:old-desktop')
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /^✓ Refreshed: 3 sessions/ })).toBeDefined()
+  await ui.press({ key: 'hk-delete' })
+  expect(calls.deletes).toHaveLength(0)
+  expect(await ui.find({ type: 'Text', text: /Highlight a session or a category/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -341,7 +380,7 @@ test('the Auto-delete list has 30 days (default) in the 30-day spot', async ($, 
   await ui.unmount()
 })
 
-test("the clean up's success line clears itself after a few seconds", async ($, on) => {
+test('refresh and Cancel reset cleanup confirmation, and success clears after a few seconds', async ($, on) => {
   const calls = fresh()
   engine(on, calls)
   const clock = mock.clock(on)
@@ -349,7 +388,14 @@ test("the clean up's success line clears itself after a few seconds", async ($, 
   await $.command.run({ command: 'transcripts' })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'purge' })
-  await ui.press({ key: 'purge-yes' })
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ key: 'purge-no' })).toBeUndefined()
+  await ui.press({ key: 'purge' })
+  expect(calls.deletes.length).toBe(0)
+  await ui.press({ key: 'purge-no' })
+  await ui.press({ key: 'purge' })
+  expect(calls.deletes.length).toBe(0)
+  await ui.press({ key: 'purge' })
   expect(await ui.find({ type: 'Text', text: /^✓ Clean up done/ })).toBeDefined()
   await clock.advance(9_000)
   expect(await ui.find({ type: 'Text', text: /^✓ Clean up done/ })).toBeUndefined()
