@@ -184,7 +184,7 @@ test('x shows a yellow warning, then a second x cleans up only expired transcrip
   await ui.unmount()
 })
 
-test('the Auto-delete policy sits above Refresh, and Clean up now below it', async ($, on) => {
+test('the hint explains d and c, with only Refresh and Clean up now in the action list', async ($, on) => {
   const calls = fresh()
   engine(on, calls)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -192,7 +192,10 @@ test('the Auto-delete policy sits above Refresh, and Clean up now below it', asy
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
   expect(keys.indexOf('auto')).toBeLessThan(keys.indexOf('refresh'))
-  expect(keys.indexOf('hk-delete')).toBeLessThan(keys.indexOf('purge'))
+  expect(keys[keys.indexOf('refresh') + 1]).toBe('purge')
+  const hint = (await ui.find({ type: 'Text', text: /Tab move/ }))?.text
+  expect(hint).toContain('d delete (at once) · c copy resume')
+  expect(hint).not.toMatch(/r refresh|x clean up/)
   expect((await ui.find({ type: 'Text', text: /Auto-delete policy/ }))?.props).toMatchObject({ color: '#7d5bb5' })
   await ui.unmount()
 })

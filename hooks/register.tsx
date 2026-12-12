@@ -756,7 +756,12 @@ export const register: Register = on => {
         {!e.props.isFocused && (
           <Text color={AMBER}>The keyboard is on the prompt: press ctrl+x tab (or click here) to use this pane.</Text>
         )}
-        <Text dimColor>↑↓ or Tab move · Enter select · d delete · c copy resume · r refresh · x clean up · Esc cancel / close</Text>
+        <Text dimColor>↑↓ or Tab move · Enter select · d delete (at once) · c copy resume · Esc cancel / close</Text>
+        {/* Register the shortcuts without adding selectable rows to the pane. */}
+        <Box display="none">
+          <Button key={DELETE_KEY} hotkey="d" label="Delete highlighted item" onPress={() => pressDelete($)} />
+          <Button key={COPY_KEY} hotkey="c" label="Copy resume command" onPress={pressed => pressCopy($, pressed.surface)} />
+        </Box>
         {statusUnder('top')}
 
         <Box flexDirection="column" marginTop={1}>
@@ -798,14 +803,6 @@ export const register: Register = on => {
 
         <Box flexDirection="column" marginTop={1}>
           <Button key={stop('refresh')} plain hotkey="r" label="Refresh" {...start('refresh')} onPress={() => rescan($, 'refresh')} />
-          <Button key={DELETE_KEY} plain hotkey="d" label="Delete the highlighted item (at once)" onPress={() => pressDelete($)} />
-          <Button
-            key={COPY_KEY}
-            plain
-            hotkey="c"
-            label="Copy the highlighted session's resume command"
-            onPress={pressed => pressCopy($, pressed.surface)}
-          />
           {statusUnder('refresh')}
           {/* Drawn while its confirm shows too, so the highlight has somewhere to rest as the confirm goes. */}
           <Button
