@@ -448,7 +448,7 @@ test('copying from the details box closes it and says so under the row', async (
   }
 })
 
-test('status lines sit under what they are about, never at the top, and clear themselves', async ($, on) => {
+test('delete reports under the group and refresh under the help line, then both clear', async ($, on) => {
   const calls = fresh()
   engine(on, calls)
   const clock = mock.clock(on)
@@ -467,8 +467,10 @@ test('status lines sit under what they are about, never at the top, and clear th
   await clock.advance(9_000)
   expect(await ui.find({ type: 'Text', text: /^✓ Deleted/ })).toBeUndefined()
 
-  // a refresh reports under Refresh
   await ui.press({ key: 'refresh' })
-  expect(await ui.find({ type: 'Text', text: /^✓ Refreshed: 3 sessions/ })).toBeDefined()
+  const refreshed = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  expect(refreshed[refreshed.findIndex(t => /Tab move/.test(t)) + 1]).toMatch(/^✓ Refreshed: 3 sessions/)
+  await clock.advance(3_000)
+  expect(await ui.find({ type: 'Text', text: /^✓ Refreshed/ })).toBeUndefined()
   await ui.unmount()
 })

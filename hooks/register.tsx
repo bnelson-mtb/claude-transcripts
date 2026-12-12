@@ -211,7 +211,7 @@ async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): P
   if (!isQuiet && isRefreshing) return
   if (!isQuiet) isRefreshing = true
   const startedAt = edits
-  // "Scanning…" sits at the top, under the help line; what the scan found goes under Refresh.
+  // The refresh result replaces "Scanning…" under the help line.
   const id = isQuiet ? null : await flash($, 'top', 'Scanning…', 'busy')
   try {
     if (mode === 'refresh') {
@@ -226,7 +226,7 @@ async function rescan($: EngineInterface, mode: 'open' | 'refresh' | 'quiet'): P
     if (scan.errors.length > 0) {
       await flash($, 'refresh', `Scan warnings: ${scan.errors.slice(0, 2).join('; ')}`, 'warn')
     } else if (mode === 'refresh') {
-      await flash($, 'refresh', `✓ Refreshed: ${plural(scan.rows.length, 'session')}.`, 'ok', CHECKED_MS)
+      await flash($, 'top', `✓ Refreshed: ${plural(scan.rows.length, 'session')}.`, 'ok', CHECKED_MS)
     } else if (id !== null) {
       await clearFlash($, id)
     }
