@@ -485,7 +485,17 @@ async function pressDelete($: EngineInterface): Promise<void> {
   await deleteSession($, row)
 }
 
+/** Sets the auto-delete period; says at once that it is saving, and says why when it fails. */
 async function setDays($: EngineInterface, days: number | null): Promise<void> {
+  await flash($, 'auto', 'Saving…', 'busy')
+  try {
+    await writeDays($, days)
+  } catch (err) {
+    await flash($, 'auto', `The auto-delete period was not changed: ${message(err)}`, 'error')
+  }
+}
+
+async function writeDays($: EngineInterface, days: number | null): Promise<void> {
   const home = await $.env.get('USERPROFILE')
   if (!home) {
     await flash($, 'auto', 'Could not find your home folder; the setting was not changed.', 'error')

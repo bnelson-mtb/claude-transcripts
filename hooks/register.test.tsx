@@ -51,6 +51,8 @@ type Calls = {
   opens: unknown[]
   focuses: string[]
   scrolls: unknown[]
+  /** Set to make the next writes fail as the OS would. */
+  writeError?: string
 }
 const fresh = (): Calls => ({ deletes: [], writes: [], opens: [], focuses: [], scrolls: [] })
 
@@ -74,6 +76,7 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1], calls: Calls) {
   on('fs.exists', () => ({ value: true }))
   on('fs.read', () => ({ value: '{\n  "theme": "dark"\n}\n' }))
   on('fs.write', (_, e) => {
+    if (calls.writeError !== undefined) return { deny: calls.writeError }
     calls.writes.push({ path: e.path, text: e.text })
     return { value: undefined }
   })
@@ -199,6 +202,27 @@ test('a preset writes cleanupPeriodDays and keeps the other settings', async ($,
   await ui.input({ key: 'days-custom', text: 'abc' })
   expect(await ui.find({ type: 'Text', text: /^Enter a whole number/ })).toBeDefined()
   expect(calls.writes.length).toBe(2)
+  await ui.unmount()
+})
+
+test('a preset adds cleanupPeriodDays to settings that lack it, and a failed write says so', async ($, on) => {
+  const calls = fresh()
+  engine(on, calls)
+  mock.clock(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'transcripts' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'auto' })
+  await ui.press({ key: 'days-60' })
+  expect(JSON.parse(calls.writes[0]?.text ?? '{}')).toEqual({ theme: 'dark', cleanupPeriodDays: 60 })
+  expect(await ui.find({ type: 'Text', text: /^✓ Auto-delete period set to 60 days/ })).toBeDefined()
+
+  calls.writeError = 'EPERM: operation not permitted'
+  await ui.press({ key: 'days-90' })
+  const failed = await ui.find({ type: 'Text', text: /^The auto-delete period was not changed: .*EPERM/ })
+  expect(failed?.props).toMatchObject({ color: 'red' })
+  expect((await ui.find({ type: 'Text', text: /Code transcripts after/ }))?.text).toBe('  Code transcripts after 60 days')
   await ui.unmount()
 })
 
